@@ -7,7 +7,7 @@ from config import (
     COLLECTION_NAME,
     DOCS_DIR,
     EMBEDDING_MODEL,
-    gemini_client,
+    get_client,
 )
 from observability import span
 from rag.chunking import chunk_documents as chunk_all
@@ -48,7 +48,7 @@ class GeminiEmbeddingFunction:
         for i in range(0, len(texts), EMBED_BATCH_SIZE):
             batch = list(texts[i:i + EMBED_BATCH_SIZE])
             with span("embed", model=EMBEDDING_MODEL, task_type=task_type, texts=len(batch)):
-                result = gemini_client.models.embed_content(
+                result = get_client().models.embed_content(
                     model=EMBEDDING_MODEL,
                     contents=batch,
                     config=types.EmbedContentConfig(task_type=task_type),
@@ -88,18 +88,22 @@ def store_in_chromadb(chunks):
     print(f"Stored {collection.count()} chunks in ChromaDB")
 
 
-if __name__ == "__main__":
-    print("=== Phase 1: Ingestion ===")
-
+def build_index():
+    """Load, chunk, embed and store everything in data/. Returns the number of chunks."""
     print("\n[1/3] Loading documents...")
     documents = load_documents()
     if not documents:
-        raise SystemExit(f"No .txt files found in {DOCS_DIR}")
+        raise SystemExit(f"No supported documents (.txt, .md, .pdf) found in {DOCS_DIR}")
 
     print("\n[2/3] Chunking...")
     chunks = chunk_documents(documents)
 
     print("\n[3/3] Storing in ChromaDB...")
     store_in_chromadb(chunks)
+    return len(chunks)
 
+
+if __name__ == "__main__":
+    print("=== Phase 1: Ingestion ===")
+    build_index()
     print("\nDone! Run phase1_rag.py to query.")

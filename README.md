@@ -1,6 +1,6 @@
 # IT Support Agent
 
-[![tests](https://github.com/Prathamesh0309/it-support-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Prathamesh0309/it-support-agent/actions/workflows/ci.yml)
+[![tests](https://github.com/Prathamesh0309/it-helpdesk-ai-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Prathamesh0309/it-helpdesk-ai-agent/actions/workflows/ci.yml)
 
 An IT helpdesk assistant that answers from a knowledge base and takes action through MCP tools. The retrieval stack is written from scratch (chunking, BM25, rank fusion, a relevance guardrail), and every claim about quality is backed by an eval you can run.
 
@@ -16,7 +16,8 @@ An IT helpdesk assistant that answers from a knowledge base and takes action thr
 | **Evals** | Retrieval metrics (hit@k, MRR) separate from generation metrics (LLM-as-judge, different model from the generator); chunking and retrieval-mode ablations; regression gate in CI | `evals/`, `evaluate_rag.py` |
 | **Observability** | One JSON trace per request with timed spans, token counts, retries, tool calls; a report CLI for latency percentiles, refusal and escalation rates | `observability.py`, `trace_report.py` |
 | **Reliability** | Exponential backoff on 5xx and 429, safe fallbacks when the decision step fails | `config.generate` |
-| **Tests / CI** | 68 offline tests (all model and tool calls mocked), GitHub Actions on every push, plus a manual live-eval workflow | `tests/`, `.github/workflows/` |
+| **Chat UI** | Streamlit app: chat, the sources and similarity scores behind each answer, the guardrail decision, tool calls, and a per-session ticket list. Bring-your-own-key or a rate-limited shared key | `app.py`, `ui_service.py` |
+| **Tests / CI** | 85 offline tests (all model and tool calls mocked), GitHub Actions on every push, plus a manual live-eval workflow | `tests/`, `.github/workflows/` |
 
 ## Architecture
 
@@ -90,14 +91,15 @@ reports request count, p50/p95 latency overall and per span, LLM calls per reque
 Requires Python 3.10+ and a Gemini API key.
 
 ```bash
-git clone https://github.com/Prathamesh0309/it-support-agent
-cd it-support-agent
+git clone https://github.com/Prathamesh0309/it-helpdesk-ai-agent
+cd it-helpdesk-ai-agent
 python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 echo "GEMINI_API_KEY=your_key_here" > .env
 
 python phase1_ingest.py     # parse, chunk, embed and index data/ (txt, md, pdf)
-python orchestrator.py      # the agent: retrieval + tool actions
+python orchestrator.py      # the agent in the terminal: retrieval + tool actions
+streamlit run app.py        # the same agent with a chat UI (builds the index on first use if it is missing)
 ```
 
 | Setting | Default | Meaning |
@@ -107,11 +109,25 @@ python orchestrator.py      # the agent: retrieval + tool actions
 | `JUDGE_MODEL` | see `config.py` | Model used by the LLM judge |
 | `TRACING` / `TRACE_FILE` / `TRACE_CONTENT` | `1` / `traces/traces.jsonl` / off | Tracing switch, location, and opt-in raw query text |
 
+## Chat UI and hosting
+
+`streamlit run app.py` starts the UI. Under each answer, **How the agent got there** shows the retrieved documents and sections with their similarity scores, whether the best score cleared the guardrail threshold, the decision the model made, each tool call with its arguments and result, and step timings. Tickets are mock tickets; the Tickets tab lists only the ones created in your own session.
+
+Gemini keys: with `GEMINI_API_KEY` set (environment variable or Streamlit secret) visitors can use that key within a cap, `DEMO_MESSAGES_PER_SESSION` (default 10) and `DEMO_MESSAGES_PER_DAY` (default 150). The counters live in process memory, so they reset when the app restarts; they stop accidents, not abuse. Visitors can instead paste their own key, which is used for their requests only and is never stored. With no server key set, own-key is the only mode.
+
+Deploying to Streamlit Community Cloud (free for public apps; apps hibernate after a period without visitors and wake on the next visit):
+
+1. Push the repo to GitHub. On share.streamlit.io choose **New app**, pick the repo and branch, and set the main file to `app.py`.
+2. Under **Advanced settings > Secrets**, optionally add `GEMINI_API_KEY = "..."` for the shared key. Leave it out to make every visitor bring a key.
+3. Deploy. The search index is built on the first request (one batch of embedding calls), and is rebuilt if the app's disk is reset.
+
+The Community Cloud disk is temporary, so tickets and the index do not survive a restart. I have not deployed this yet; check the app's logs on the first run, especially ChromaDB's startup and memory use.
+
 ## Testing and evals
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                                           # 68 offline tests, no API key
+pytest                                           # 85 offline tests, no API key
 python -m evals.retrieval_eval --chunking all    # offline BM25 + chunking ablation
 python -m evals.retrieval_eval --chunking all --split test   # held-out split only
 python evaluate_rag.py --compare                 # live: dense vs bm25 vs hybrid
@@ -128,9 +144,10 @@ The `live-eval` GitHub Actions workflow runs the live evaluation on demand; add 
 | `rag/` | Loaders (txt/md/pdf), chunking strategies, BM25, rank fusion. No API calls |
 | `phase1_ingest.py` | Loads `data/` documents, chunks, embeds, indexes into ChromaDB |
 | `phase1_rag.py` | Dense, BM25 and hybrid retrieval; the relevance guardrail; answer generation |
-| `orchestrator.py` | Decides actions and calls MCP tools; one trace per request |
+| `orchestrator.py` | Decides actions and calls MCP tools; `run_turn` returns the full structured result, one trace per request |
+| `app.py`, `ui_service.py` | Streamlit chat UI and its testable logic: running a turn, usage limits, result formatting |
 | `mcp_server.py` | MCP tool server (tickets persist to `tickets.json`) |
-| `config.py` | Models, retrieval settings, retrying Gemini client |
+| `config.py` | Models, retrieval settings, retrying Gemini client with optional per-request API key |
 | `observability.py`, `trace_report.py` | Tracing and the report CLI |
 | `evals/` | Dataset (`dataset.jsonl`) and the offline retrieval evaluation |
 | `evaluate_rag.py` | Live evaluation: retrieval modes, guardrail, LLM judge, gates |

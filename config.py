@@ -1,4 +1,6 @@
-"""Shared settings and the single Gemini client used by every module."""
+"""Shared settings and the Gemini client used by every module."""
+import contextlib
+import contextvars
 import os
 import time
 
@@ -11,10 +13,33 @@ from observability import span
 load_dotenv()
 
 _api_key = os.getenv("GEMINI_API_KEY")
-if not _api_key:
-    raise RuntimeError("GEMINI_API_KEY is not set. Add it to a .env file (see README).")
 
-gemini_client = genai.Client(api_key=_api_key)
+# Default client, built from the environment. It is None when no key is set, which
+# is allowed: the hosted demo can run entirely on keys that visitors paste in.
+gemini_client = genai.Client(api_key=_api_key) if _api_key else None
+
+# A per-request key (see use_api_key). A ContextVar rather than a global, so two
+# visitors using the same server process can never see each other's key. It also
+# follows asyncio.to_thread, which the orchestrator uses.
+_client_override = contextvars.ContextVar("gemini_client_override", default=None)
+
+
+def get_client():
+    """The client for the current request: a per-request key if one is set, else the default."""
+    client = _client_override.get() or gemini_client
+    if client is None:
+        raise RuntimeError("GEMINI_API_KEY is not set. Add it to a .env file (see README).")
+    return client
+
+
+@contextlib.contextmanager
+def use_api_key(key):
+    """Run the enclosed calls with this API key instead of the default one."""
+    token = _client_override.set(genai.Client(api_key=key))
+    try:
+        yield
+    finally:
+        _client_override.reset(token)
 
 # Models
 EMBEDDING_MODEL = "gemini-embedding-001"
@@ -61,7 +86,7 @@ def generate(model, contents, config=None, retries=6):
     with span("llm.generate", model=model) as s:
         for attempt in range(retries + 1):
             try:
-                response = gemini_client.models.generate_content(
+                response = get_client().models.generate_content(
                     model=model, contents=contents, config=config
                 )
             except (errors.ServerError, errors.ClientError) as e:
