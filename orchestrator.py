@@ -2,12 +2,13 @@ import asyncio
 import json
 import os
 import sys
+import time
 
 from google.genai import types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from config import GENERATION_MODEL, generate
+from config import GENERATION_MODEL, MIN_RELEVANCE, generate
 from observability import annotate, describe_text, span, trace
 from phase1_rag import format_history, generate_answer, is_relevant, retrieve
 
@@ -82,30 +83,60 @@ async def call_tool(session, name, args):
     return result.content[0].text
 
 
-async def orchestrate(session, query, employee_name, history):
-    """Handle one employee message. Each call is one trace (see observability.py)."""
+def _describe_chunk(chunk):
+    """The parts of a retrieved chunk a UI or a log needs, without ChromaDB internals."""
+    return {
+        "source": chunk.get("source"),
+        "title": chunk.get("title", ""),
+        "score": chunk.get("score"),  # dense cosine similarity; None if only BM25 found it
+        "bm25": chunk.get("bm25"),
+        "text": chunk.get("text", ""),
+    }
+
+
+async def run_turn(session, query, employee_name, history):
+    """Handle one employee message and return everything that happened, as a dict.
+
+    Keys: answer (the knowledge-base answer), final_response (answer plus any
+    actions), sources, answered_from_kb, relevance_threshold, decision, actions
+    (tool, args, result for each call) and timings_ms. Each call is one trace
+    (see observability.py).
+    """
     with trace("support_request", query=describe_text(query), turn=len(history) // 2 + 1):
-        return await _orchestrate(session, query, employee_name, history)
+        return await _run_turn(session, query, employee_name, history)
 
 
-async def _orchestrate(session, query, employee_name, history):
+async def orchestrate(session, query, employee_name, history):
+    """Like run_turn, but returns only the text reply. The terminal loop uses this."""
+    return (await run_turn(session, query, employee_name, history))["final_response"]
+
+
+async def _run_turn(session, query, employee_name, history):
     print(f"\n{'='*55}\n  Query: {query}\n{'='*55}")
+    timings = {}
 
     # Step 1: RAG (retrieval sees history via query rewriting)
     print("\n[1/3] Running RAG pipeline...")
+    t0 = time.perf_counter()
     chunks = await asyncio.to_thread(retrieve, query, history)
+    timings["retrieve"] = round((time.perf_counter() - t0) * 1000)
+    t0 = time.perf_counter()
     rag_answer = await asyncio.to_thread(generate_answer, query, chunks, history)
+    timings["answer"] = round((time.perf_counter() - t0) * 1000)
     print(f"  ✓ RAG answer generated from {len(chunks)} chunks")
-    annotate(answered_from_kb=is_relevant(chunks))
+    answered_from_kb = is_relevant(chunks)
+    annotate(answered_from_kb=answered_from_kb)
 
     # Step 2: Reasoning
     print("\n[2/3] Reasoning about actions...")
+    t0 = time.perf_counter()
     with span("decide"):
         decision = await asyncio.to_thread(decide_actions, query, rag_answer, history)
+    timings["decide"] = round((time.perf_counter() - t0) * 1000)
 
     # Deterministic rule on top of the LLM: if the knowledge base had nothing
     # relevant, a human has to pick this up, so always open a ticket.
-    if not is_relevant(chunks) and not decision.get("ticket_id_to_check"):
+    if not answered_from_kb and not decision.get("ticket_id_to_check"):
         decision["needs_ticket"] = True
         decision.setdefault("ticket_priority", "medium")
         decision["reasoning"] += " (Escalated: no relevant knowledge-base content.)"
@@ -114,31 +145,34 @@ async def _orchestrate(session, query, employee_name, history):
 
     # Step 3: Act
     print("\n[3/3] Taking actions...")
+    actions = []
     actions_taken = []
 
+    async def act(label, tool, args, summary):
+        print(f"  → {label}...")
+        t = time.perf_counter()
+        result = await call_tool(session, tool, args)
+        actions.append({"tool": tool, "args": args, "result": result,
+                        "duration_ms": round((time.perf_counter() - t) * 1000)})
+        actions_taken.append(f"{summary}: {result}")
+
     if decision.get("ticket_id_to_check"):
-        print("  → Checking ticket status...")
-        result = await call_tool(session, "check_ticket_status",
-                                 {"ticket_id": decision["ticket_id_to_check"]})
-        actions_taken.append(f"Ticket status: {result}")
+        await act("Checking ticket status", "check_ticket_status",
+                  {"ticket_id": decision["ticket_id_to_check"]}, "Ticket status")
 
     if decision.get("needs_ticket"):
-        print("  → Creating ticket...")
-        result = await call_tool(session, "create_ticket", {
+        await act("Creating ticket", "create_ticket", {
             "employee_name": employee_name,
             "issue_summary": query,
             "priority": decision.get("ticket_priority", "medium"),
-        })
-        actions_taken.append(f"Ticket created: {result}")
+        }, "Ticket created")
 
     if decision.get("needs_slack"):
-        print("  → Notifying Slack...")
-        result = await call_tool(session, "notify_slack", {
+        await act("Notifying Slack", "notify_slack", {
             "channel": "it-help",
             "message": f"Employee {employee_name} needs help: {query}",
             "urgency": decision.get("slack_urgency", "normal"),
-        })
-        actions_taken.append(f"Slack notified: {result}")
+        }, "Slack notified")
 
     if not actions_taken:
         print("  ✓ No actions needed - RAG answer is sufficient")
@@ -148,7 +182,17 @@ async def _orchestrate(session, query, employee_name, history):
         final_response += "\n\n--- Actions Taken ---"
         for action in actions_taken:
             final_response += f"\n• {action}"
-    return final_response
+
+    return {
+        "answer": rag_answer,
+        "final_response": final_response,
+        "sources": [_describe_chunk(c) for c in chunks],
+        "answered_from_kb": answered_from_kb,
+        "relevance_threshold": MIN_RELEVANCE,
+        "decision": decision,
+        "actions": actions,
+        "timings_ms": timings,
+    }
 
 
 async def main():
